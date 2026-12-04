@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Qayed — API publique v1
-  version: "1.2.0"
+  version: "1.2.1"
   summary: API partenaires + widget embarqué pour la fiche de police Qayed.
   description: |
     API publique v1 permettant à une plateforme tierce (PMS, moteur de réservation…)
@@ -128,6 +128,23 @@ info:
     - Départs automatiques quotidiens des séjours créés via l'API.
     - Widget : ouverture directe sur le scan du premier voyageur, validation
       partielle, messages `postMessage` documentés.
+
+    ### Correctif 1.2.1
+
+    Aucun champ ni valeur ajouté ou retiré ; calcul de deux champs corrigé :
+
+    - `delivery_status` s'agrège désormais **par voyageur** : un voyageur est transmis
+      dès qu'un de ses envois a abouti, quel que soit le destinataire, y compris quand
+      le canal a accusé la livraison après un échec consigné. Avant 1.2.1, l'échec
+      d'un seul destinataire (alors qu'un autre avait reçu la fiche) mettait la fiche
+      en `failed` à tort.
+    - `authority_status` suit la même agrégation : `relayed` ⇔ `delivery_status =
+      sent`, `unavailable` ⇔ `delivery_status = failed`. Les deux champs ne se
+      contredisent plus (`relayed` + `failed` n'est plus possible). Utilisez
+      `delivery_status` ; `authority_status` est conservé pour compatibilité.
+    - Effet immédiat sur les fiches existantes (le statut est recalculé à chaque
+      lecture) ; aucun webhook n'est réémis pour elles : relisez
+      `GET /v1/fiches/{fiche_id}`.
 
     ### Nouveautés 1.2.0
 
@@ -1520,15 +1537,19 @@ components:
         authority_status:
           type: string
           enum: [pending, relayed, unavailable]
+          deprecated: true
           description: |
             **Important** : ceci N'EST PAS un accusé de réception gouvernemental —
             aucune intégration directe avec le Ministère de l'Intérieur n'existe à
-            ce jour. Cette valeur est dérivée de l'état du relais WhatsApp
-            provisoire utilisé pour la transmission aux autorités :
-            `pending` (transmission pas encore confirmée), `relayed` (message
-            délivré/lu sur le canal de transmission), `unavailable` (toutes les
-            tentatives de relais ont échoué). Ce champ est susceptible de changer
-            de sémantique le jour où une homologation officielle sera en place.
+            ce jour. Champ historique, conservé pour compatibilité : utilisez
+            `delivery_status`. Depuis 1.2.1, il en découle directement :
+            `relayed` ⇔ `delivery_status = sent` (chaque voyageur transmis),
+            `unavailable` ⇔ `delivery_status = failed` (au moins un voyageur dont
+            aucun envoi n'a abouti et dont les envois sont tous en échec définitif),
+            `pending` sinon, y compris quand aucun envoi n'existe (fiche de test,
+            brouillon, module inactif : `delivery_status` vaut alors
+            `not_applicable`). Ce champ est susceptible de changer de sémantique le
+            jour où une homologation officielle sera en place.
         reference_number: { type: string, nullable: true }
         arrival_date: { type: string, format: date, nullable: true, description: (1.1.0) Date d'arrivée. }
         departure_date: { type: string, format: date, nullable: true, description: (1.1.0) Date de départ prévue. }
@@ -1646,28 +1667,39 @@ components:
       type: string
       enum: [sent, pending, failed, not_applicable]
       description: |
-        (1.2.0) Statut d'envoi de la fiche à l'autorité, par le circuit de
-        transmission actuel de Qayed (un envoi par voyageur et par destinataire).
-        Comme `authority_status`, ce n'est **pas** un accusé de réception
-        gouvernemental : `sent` signifie que le canal de transmission a accepté
-        tous les envois.
+        (1.2.0, calcul corrigé en 1.2.1) Statut d'envoi de la fiche à l'autorité,
+        par le circuit de transmission actuel de Qayed (un envoi par voyageur et
+        par destinataire). Comme `authority_status`, ce n'est **pas** un accusé de
+        réception gouvernemental : un envoi est « transmis » quand le canal de
+        transmission l'a accepté ou en a accusé la livraison.
 
-        Agrégation sur l'ensemble des envois de la fiche (fiche multi-voyageurs) :
+        Agrégation **par voyageur** (1.2.1) : un voyageur est transmis dès qu'un de
+        ses envois l'est, quel que soit le destinataire. Puis sur la fiche :
 
-        - `failed` : au moins un envoi est en échec définitif (abandonné après
-          reprises, refusé par le canal, ou bloqué avant envoi) ;
-        - sinon `pending` : au moins un envoi est en file ou en reprise, ou la fiche
-          est validée et ses envois ne sont pas encore créés ;
-        - sinon `sent` : tous les envois ont abouti.
+        - `sent` : chaque voyageur est transmis ;
+        - `failed` : au moins un voyageur n'est pas transmis et tous ses envois sont
+          en échec définitif (abandonnés après reprises, refusés par le canal, ou
+          bloqués avant envoi, par exemple identité incomplète) ;
+        - `pending` : sinon — au moins un voyageur attend un envoi en file ou en
+          reprise, ou la fiche est validée et ses envois ne sont pas encore créés ;
+        - `not_applicable` : fiche créée en mode test (jamais transmise), brouillon
+          (rien n'est transmis avant validation), fiche annulée ou non venue sans
+          envoi, ou module d'envoi inactif pour cet établissement (aucun envoi
+          n'existe).
 
-        `not_applicable` : fiche créée en mode test (jamais transmise), brouillon
-        (rien n'est transmis avant validation), fiche annulée ou non venue sans
-        envoi, ou module d'envoi inactif pour cet établissement (aucun envoi
-        n'existe).
+        Évolutions possibles (relisez la fiche, ne figez pas le statut) :
 
-        La valeur peut évoluer : un échec signalé après acceptation par le canal
-        repasse la fiche en `pending` ou `failed` ; un renvoi décidé par l'équipe
-        Qayed peut faire passer une fiche `failed` à `pending` puis `sent`.
+        - `pending` → `sent` ou `failed` au fil des envois ;
+        - `sent` → `pending` ou `failed` si le canal signale après coup un échec de
+          livraison ;
+        - `failed` → `pending` → `sent` : uniquement après une relance. Il n'existe
+          pas de relance automatique d'un échec définitif ; c'est l'équipe Qayed
+          (ou une correction de la fiche suivie d'une relance) qui la déclenche.
+          `failed` → `sent` sans relance n'arrive que si le canal accuse la
+          livraison d'un envoi déjà compté en échec.
+
+        Affichage conseillé : `failed` = action requise (fiche à vérifier, Qayed est
+        alerté de son côté) ; `pending` = en cours ; `sent` = transmise.
     FicheListItem:
       type: object
       description: (1.2.0) Élément de `GET /v1/fiches`. Aucun numéro de document, aucune date de naissance, aucune image.
@@ -1716,8 +1748,8 @@ components:
       type: object
       description: |
         (1.2.0) Événement Qayed-Event = fiche.delivered. Émis une seule fois par fiche
-        quand tous ses envois à l'autorité ont abouti (`delivery_status` passe à
-        `sent`). Live uniquement, fiches créées via l'API uniquement. Si des voyageurs
+        quand chacun de ses voyageurs est transmis à l'autorité (`delivery_status`
+        passe à `sent`). Live uniquement, fiches créées via l'API uniquement. Si des voyageurs
         sont ajoutés ensuite (mode `amend`), aucun second `fiche.delivered` n'est
         émis : relisez `GET /v1/fiches/{fiche_id}`.
       properties:
@@ -1732,8 +1764,10 @@ components:
       type: object
       description: |
         (1.2.0) Événement Qayed-Event = fiche.delivery_failed. Émis une seule fois par
-        fiche, au premier échec DÉFINITIF d'un de ses envois à l'autorité (les échecs
-        temporaires, repris automatiquement, ne le déclenchent pas). Live uniquement,
+        fiche, quand `delivery_status` passe à `failed` : un voyageur dont aucun envoi
+        n'a abouti et dont tous les envois sont en échec DÉFINITIF (les échecs
+        temporaires, repris automatiquement, ne le déclenchent pas ; depuis 1.2.1,
+        l'échec d'un destinataire quand un autre a reçu la fiche non plus). Live uniquement,
         fiches créées via l'API uniquement. L'équipe Qayed est alertée de son côté ;
         si l'envoi est ensuite relancé avec succès, `fiche.delivered` suit.
       properties:

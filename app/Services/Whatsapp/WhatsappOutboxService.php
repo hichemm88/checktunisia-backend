@@ -845,6 +845,23 @@ class WhatsappOutboxService
             $updates['delivered_at'] = $job->delivered_at ?? now();
         }
 
+        /*
+         * Livraison accusée sur une ligne qui n'est plus « sent » : un échec
+         * (de livraison signalé avant, ou abandon après 24 h) a été consigné,
+         * puis Meta confirme que le message est bien arrivé. La fiche EST
+         * chez le destinataire : la laisser en failed afficherait un échec
+         * qui n'existe pas (API partenaire), et la laisser en pending la
+         * renverrait au poste en double à la prochaine reprise. last_error
+         * est conservé : la trace de l'incident reste lisible.
+         */
+        if (in_array($status, [WhatsappSendLog::DELIVERY_DELIVERED, WhatsappSendLog::DELIVERY_READ], true)
+            && $job->status !== WhatsappSendLog::STATUS_SENT) {
+            $updates['status'] = WhatsappSendLog::STATUS_SENT;
+            $updates['sent_at'] = $job->sent_at ?? now();
+            $updates['next_attempt_at'] = null;
+            $updates['claimed_at'] = null;
+        }
+
         $job->update($updates);
 
         /*
@@ -1103,7 +1120,12 @@ class WhatsappOutboxService
 
     private function stuckQuery(): Builder
     {
-        return WhatsappSendLog::query()->where(function ($q) {
+        return WhatsappSendLog::query()
+            // Jamais relancer un envoi dont la livraison a été accusée : ce
+            // serait une seconde fiche au poste pour le même voyageur.
+            ->where(fn ($q) => $q->whereNull('delivery_status')
+                ->orWhereNotIn('delivery_status', [WhatsappSendLog::DELIVERY_DELIVERED, WhatsappSendLog::DELIVERY_READ]))
+            ->where(function ($q) {
             $q->where('status', WhatsappSendLog::STATUS_FAILED)
                 ->orWhere(fn ($p) => $p
                     ->where('status', WhatsappSendLog::STATUS_PENDING)

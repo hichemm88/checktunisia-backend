@@ -217,11 +217,12 @@ secret généré une seule fois). Vous recevrez un `POST` signé à chaque
   `metadata` renvoyé tel quel depuis l'étape 2).
 - `fiche.failed` — la soumission a échoué côté widget.
 - `session.expired` — le lien du widget a expiré sans soumission.
-- `fiche.delivered` (1.2.0) — tous les envois de la fiche à l'autorité ont
-  abouti (`delivery_status` = `sent`). Live uniquement, une seule fois par fiche.
-- `fiche.delivery_failed` (1.2.0) — un envoi de la fiche à l'autorité est en
-  échec définitif (`reason` : `transmission_failed` ou
-  `transmission_cancelled`). Live uniquement, une seule fois par fiche.
+- `fiche.delivered` (1.2.0) — chaque voyageur de la fiche est transmis à
+  l'autorité (`delivery_status` = `sent`). Live uniquement, une seule fois par fiche.
+- `fiche.delivery_failed` (1.2.0) — `delivery_status` passe à `failed` : un
+  voyageur dont aucun envoi n'a abouti, tous en échec définitif (`reason` :
+  `transmission_failed` ou `transmission_cancelled`). Live uniquement, une seule
+  fois par fiche.
 
 Les deux événements 1.2.0 ne portent aucune donnée personnelle (`fiche_id`,
 `session_id`, `booking_ref`, `establishment_id`, `delivery_status`,
@@ -359,6 +360,17 @@ mode `amend` (complément), sans jamais en créer une seconde.
   même valeur est sans effet.
 - `404 fiche_not_found` : brouillon, établissement non lié, fiche déjà rattachée
   à un autre partenaire, ou clé de test (les fiches réelles lui sont invisibles).
+
+## Correctif 1.2.1
+
+Aucun champ ajouté ni retiré. `delivery_status` s'agrège par voyageur : un
+voyageur est transmis dès qu'un de ses envois a abouti, quel que soit le
+destinataire (avant 1.2.1, l'échec d'un seul destinataire mettait la fiche en
+`failed` alors qu'un autre l'avait reçue). `authority_status` en découle
+(`relayed` ⇔ `sent`, `unavailable` ⇔ `failed`) et ne le contredit plus ; il est
+conservé pour compatibilité, fiez-vous à `delivery_status`. Un `failed` ne
+redevient `sent` qu'après une relance (aucune relance automatique d'un échec
+définitif) : relisez `GET /v1/fiches/{fiche_id}`.
 
 ## Nouveautés 1.2.0
 

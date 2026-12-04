@@ -7,7 +7,6 @@ use App\Http\Controllers\Controller;
 use App\Models\ApiKey;
 use App\Models\ApiPartner;
 use App\Models\CheckIn;
-use App\Models\WhatsappSendLog;
 use App\Services\PartnerApi\ErrorCodes;
 use App\Services\PartnerApi\EstablishmentLinkService;
 use App\Services\PartnerApi\FicheDeliveryStatus;
@@ -363,29 +362,12 @@ class PartnerFicheController extends Controller
     /**
      * Statut de transmission DÉRIVÉ du relais WhatsApp provisoire — PAS un
      * accusé de réception gouvernemental (aucune intégration MI n'existe
-     * aujourd'hui). Voir API-V1-DECISIONS.md. Isolé ici pour être remplaçable
-     * sans casser le contrat une fois l'homologation MI faite.
+     * aujourd'hui). Voir API-V1-DECISIONS.md. 1.2.1 : calculé par la même
+     * agrégation que delivery_status (FicheDeliveryStatus), pour que les deux
+     * champs ne se contredisent jamais (relayed ⇔ sent, unavailable ⇔ failed).
      */
     private function authorityStatusFor(CheckIn $checkIn): string
     {
-        $logs = WhatsappSendLog::where('check_in_id', $checkIn->id)->get();
-
-        if ($logs->isEmpty()) {
-            return 'pending';
-        }
-
-        $delivered = $logs->contains(fn (WhatsappSendLog $l) => in_array($l->delivery_status, [
-            WhatsappSendLog::DELIVERY_DELIVERED, WhatsappSendLog::DELIVERY_READ,
-        ], true) || $l->status === WhatsappSendLog::STATUS_SENT);
-
-        if ($delivered) {
-            return 'relayed';
-        }
-
-        $allDead = $logs->every(fn (WhatsappSendLog $l) => in_array($l->status, [
-            WhatsappSendLog::STATUS_FAILED, WhatsappSendLog::STATUS_CANCELLED,
-        ], true));
-
-        return $allDead ? 'unavailable' : 'pending';
+        return $this->deliveryStatus->authorityStatusFor($checkIn);
     }
 }

@@ -79,6 +79,147 @@ class FicheDeliveryStatusTest extends TestCase
         $this->assertSame('failed', FicheDeliveryStatus::aggregate(['sent', 'cancelled']));
     }
 
+    /**
+     * 1.2.1 — agrégation par voyageur : un voyageur est transmis dès qu'un de
+     * ses envois l'est (autre destinataire, ou livraison accusée après échec).
+     */
+    public function test_per_guest_aggregation_rules(): void
+    {
+        $row = fn (string $guest, string $status, ?string $delivery = null) => ['guest_id' => $guest, 'status' => $status, 'delivery_status' => $delivery];
+
+        // Un destinataire en échec, l'autre a reçu : transmis.
+        $this->assertSame('sent', FicheDeliveryStatus::aggregateLogs([$row('g1', 'sent'), $row('g1', 'failed')]));
+        // Échec résiduel, livraison accusée : transmis.
+        $this->assertSame('sent', FicheDeliveryStatus::aggregateLogs([$row('g1', 'failed', 'delivered')]));
+        $this->assertSame('sent', FicheDeliveryStatus::aggregateLogs([$row('g1', 'cancelled', 'read')]));
+        // Un voyageur transmis, l'autre jamais : échec réel.
+        $this->assertSame('failed', FicheDeliveryStatus::aggregateLogs([$row('g1', 'sent'), $row('g2', 'cancelled')]));
+        // Un destinataire en échec, l'autre encore en reprise : en cours.
+        $this->assertSame('pending', FicheDeliveryStatus::aggregateLogs([$row('g1', 'failed'), $row('g1', 'pending')]));
+        // Échec de livraison signalé : pas transmis.
+        $this->assertSame('failed', FicheDeliveryStatus::aggregateLogs([$row('g1', 'failed', 'failed')]));
+    }
+
+    public function test_relayed_and_failed_are_never_returned_together(): void
+    {
+        $ctx = $this->setUpLinkedPartner();
+        $this->enableDeliveryModule();
+        $auth = $this->bearer($ctx['plaintext']);
+
+        // Cas 1 : même voyageur, deux destinataires, l'un en échec définitif.
+        ['checkIn' => $multiRecipient] = $this->submittedApiFiche($ctx, 'BK-A1', guests: 1);
+        $guest = $multiRecipient->guests->first();
+        $this->makeSendLog($multiRecipient, WhatsappSendLog::STATUS_SENT, $guest, '21611111111@c.us');
+        $this->makeSendLog($multiRecipient, WhatsappSendLog::STATUS_FAILED, $guest, '21622222222@c.us');
+        $this->withHeaders($auth)->getJson("/v1/fiches/{$multiRecipient->id}")->assertOk()
+            ->assertJsonPath('delivery_status', 'sent')
+            ->assertJsonPath('authority_status', 'relayed');
+
+        // Cas 2 : abandon après 24 h, puis accusé de livraison.
+        ['checkIn' => $lateAck] = $this->submittedApiFiche($ctx, 'BK-A2', guests: 1);
+        $this->makeSendLog($lateAck, WhatsappSendLog::STATUS_FAILED)->update(['delivery_status' => 'delivered']);
+        $this->withHeaders($auth)->getJson("/v1/fiches/{$lateAck->id}")->assertOk()
+            ->assertJsonPath('delivery_status', 'sent')
+            ->assertJsonPath('authority_status', 'relayed');
+
+        // Cas 3 : un voyageur transmis, l'autre jamais : échec réel, et
+        // authority_status ne prétend plus « relayed ».
+        ['checkIn' => $partial] = $this->submittedApiFiche($ctx, 'BK-A3', guests: 2);
+        [$g1, $g2] = $partial->guests->values()->all();
+        $this->makeSendLog($partial, WhatsappSendLog::STATUS_SENT, $g1);
+        $this->makeSendLog($partial, WhatsappSendLog::STATUS_CANCELLED, $g2);
+        $this->withHeaders($auth)->getJson("/v1/fiches/{$partial->id}")->assertOk()
+            ->assertJsonPath('delivery_status', 'failed')
+            ->assertJsonPath('authority_status', 'unavailable');
+
+        // Cas 4 : tout a échoué.
+        ['checkIn' => $dead] = $this->submittedApiFiche($ctx, 'BK-B1', guests: 1);
+        $this->makeSendLog($dead, WhatsappSendLog::STATUS_FAILED);
+        $this->withHeaders($auth)->getJson("/v1/fiches/{$dead->id}")->assertOk()
+            ->assertJsonPath('delivery_status', 'failed')
+            ->assertJsonPath('authority_status', 'unavailable');
+
+        // La liste suit la même règle.
+        $items = collect($this->withHeaders($auth)->getJson('/v1/fiches?establishment_id='.$ctx['hotel']->id)->assertOk()->json('data'))
+            ->keyBy('fiche_id');
+        $this->assertSame('sent', $items[$multiRecipient->id]['delivery_status']);
+        $this->assertSame('sent', $items[$lateAck->id]['delivery_status']);
+        $this->assertSame('failed', $items[$partial->id]['delivery_status']);
+    }
+
+    public function test_late_delivery_ack_settles_a_failed_send_and_is_never_requeued(): void
+    {
+        $ctx = $this->setUpLinkedPartner();
+        $this->enableDeliveryModule();
+        ['checkIn' => $checkIn] = $this->submittedApiFiche($ctx, 'BK-ACK', guests: 1);
+        $outbox = app(WhatsappOutboxService::class);
+
+        $job = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_FAILED);
+        $job->update(['last_error' => 'abandon après 24 h', 'message_id_whatsapp' => 'wamid.X']);
+
+        $outbox->recordDeliveryUpdate($job->fresh(), WhatsappSendLog::DELIVERY_DELIVERED);
+
+        $job->refresh();
+        $this->assertSame(WhatsappSendLog::STATUS_SENT, $job->status);
+        $this->assertSame('abandon après 24 h', $job->last_error, 'la trace de l\'incident est conservée');
+        $this->assertSame('sent', app(FicheDeliveryStatus::class)->forCheckIn($checkIn->fresh()));
+
+        // Une ligne historique restée failed malgré l'accusé n'est jamais relancée.
+        $legacy = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_FAILED, null, '21633333333@c.us');
+        $legacy->update(['delivery_status' => 'read']);
+        $this->assertSame(0, $outbox->stuckCount());
+        $outbox->requeueStuck();
+        $this->assertSame(WhatsappSendLog::STATUS_FAILED, $legacy->fresh()->status);
+    }
+
+    public function test_migration_settles_delivered_rows_and_is_reversible(): void
+    {
+        $ctx = $this->setUpLinkedPartner();
+        ['checkIn' => $checkIn] = $this->submittedApiFiche($ctx, 'BK-MIG', guests: 1);
+        $delivered = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_FAILED, null, '21611111111@c.us');
+        $delivered->update(['delivery_status' => 'delivered', 'last_error' => 'x', 'error_code' => '131049']);
+        $reallyFailed = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_FAILED, null, '21622222222@c.us');
+
+        $migration = require base_path('database/migrations/2026_12_04_000001_settle_delivered_whatsapp_sends_marked_failed.php');
+        $migration->up();
+
+        $this->assertSame('sent', $delivered->fresh()->status);
+        $this->assertSame('131049', $delivered->fresh()->error_code);
+        $this->assertNotNull($delivered->fresh()->sent_at);
+        $this->assertSame('failed', $reallyFailed->fresh()->status);
+
+        $migration->down();
+        $this->assertSame('failed', $delivered->fresh()->status);
+        $this->assertNull($delivered->fresh()->sent_at);
+        $migration->up();
+    }
+
+    public function test_diagnostic_command_explains_and_resends_only_untransmitted_guests(): void
+    {
+        $ctx = $this->setUpLinkedPartner();
+        $this->enableDeliveryModule();
+        ['checkIn' => $checkIn] = $this->submittedApiFiche($ctx, 'BK-CMD', guests: 2);
+        [$g1, $g2] = $checkIn->guests->values()->all();
+        $sent = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_SENT, $g1);
+        $otherRecipient = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_FAILED, $g1, '21699999999@c.us');
+        $dead = $this->makeSendLog($checkIn, WhatsappSendLog::STATUS_FAILED, $g2);
+        $dead->update(['error_code' => '131000', 'last_error' => '[131000] Something went wrong']);
+
+        $this->artisan('partner:fiche-delivery', ['fiches' => [$checkIn->id], '--resend' => true])
+            ->expectsOutputToContain('delivery_status actuel (1.2.1)          : failed')
+            ->expectsOutputToContain('AUCUN envoi transmis')
+            ->expectsOutputToContain('Aperçu seulement')
+            ->assertSuccessful();
+        $this->assertSame('failed', $dead->fresh()->status);
+
+        $this->artisan('partner:fiche-delivery', ['fiches' => [$checkIn->id], '--resend' => true, '--apply' => true])
+            ->assertSuccessful();
+
+        $this->assertSame('pending', $dead->fresh()->status);
+        $this->assertSame('failed', $otherRecipient->fresh()->status, 'voyageur déjà transmis : pas de doublon');
+        $this->assertSame('sent', $sent->fresh()->status);
+    }
+
     public function test_delivery_status_is_exposed_in_fiche_and_both_session_responses(): void
     {
         $ctx = $this->setUpLinkedPartner();
